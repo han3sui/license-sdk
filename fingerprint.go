@@ -69,17 +69,23 @@ func collectFingerprintParts(fallbackFile string) ([]string, string) {
 }
 
 func loadOrCreateFallbackID(path string) string {
-	if raw, err := os.ReadFile(path); err == nil {
+	raw, err := os.ReadFile(path)
+	if err == nil {
 		if id := strings.TrimSpace(string(raw)); id != "" {
 			return id
 		}
+	} else if !os.IsNotExist(err) {
+		// 非“文件不存在”的读取失败（如权限/I/O 错误）不再覆盖原文件，直接退化
+		return ""
 	}
 	buf := make([]byte, 16)
 	if _, err := rand.Read(buf); err != nil {
 		return ""
 	}
 	id := hex.EncodeToString(buf)
-	_ = atomicWriteFile(path, []byte(id+"\n"), 0600)
+	if err := atomicWriteFile(path, []byte(id+"\n"), 0600); err != nil {
+		return ""
+	}
 	return id
 }
 

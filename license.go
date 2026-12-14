@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,17 +16,29 @@ import (
 	"time"
 )
 
+// transientError 标记可容灾的临时通信错误（网络 I/O 失败、超时或 HTTP 5xx/429）。
+type transientError struct{ err error }
+
+func (e transientError) Error() string { return e.err.Error() }
+func (e transientError) Unwrap() error { return e.err }
+
+func isTransientError(err error) bool {
+	var te transientError
+	return errors.As(err, &te)
+}
+
 // Client License SDK 客户端（纯 v2 防重放协议：activate / heartbeat / deactivate）
 type Client struct {
 	config            Config
 	fingerprintSource string
 	httpClient        *http.Client
-	stopCh            chan struct{}
+	hbCancel          context.CancelFunc
 	watchdogCh        chan struct{}
 	mu                sync.Mutex
 	running           bool
 	watchdogOn        bool
 	onRenewed         func(res *VerifyResult)
+	onLeaseWriteErr   func(err error)
 	lastHeartbeatOK   time.Time
 }
 
@@ -54,7 +67,6 @@ func NewClient(config Config) *Client {
 		config:            config,
 		fingerprintSource: fpSource,
 		httpClient:        &http.Client{Timeout: config.HTTPTimeout},
-		stopCh:            make(chan struct{}),
 		watchdogCh:        make(chan struct{}),
 	}
 }
@@ -77,11 +89,15 @@ func (c *Client) Activate() (*VerifyResult, error) {
 		"public_key":           c.config.PublicKey,
 		"nonce":                nonce,
 	}
-	return c.callOnline("/api/v1/license/activate", reqBody, nonce, "activation failed")
+	return c.callOnline(context.Background(), "/api/v1/license/activate", reqBody, nonce, "activation failed", true)
 }
 
 // Heartbeat 执行一次在线心跳校验与续租（同时用于启动恢复与定时保活）
 func (c *Client) Heartbeat() (*VerifyResult, error) {
+	return c.heartbeatContext(context.Background())
+}
+
+func (c *Client) heartbeatContext(ctx context.Context) (*VerifyResult, error) {
 	if c.config.ServerURL == "" {
 		return nil, fmt.Errorf("ServerURL is required for heartbeat")
 	}
@@ -95,10 +111,10 @@ func (c *Client) Heartbeat() (*VerifyResult, error) {
 		"public_key":           c.config.PublicKey,
 		"nonce":                nonce,
 	}
-	return c.callOnline("/api/v1/license/heartbeat", reqBody, nonce, "heartbeat failed")
+	return c.callOnline(ctx, "/api/v1/license/heartbeat", reqBody, nonce, "heartbeat failed", true)
 }
 
-// Deactivate 注销实例并清除本地租约
+// Deactivate 注销实例（校验服务端签名响应中的 nonce 与绑定信息，并清除本地租约）
 func (c *Client) Deactivate() error {
 	c.ClearLease()
 	if c.config.ServerURL == "" {
@@ -114,11 +130,7 @@ func (c *Client) Deactivate() error {
 		"public_key":           c.config.PublicKey,
 		"nonce":                nonce,
 	}
-	respBody, err := c.postJSON("/api/v1/license/deactivate", reqBody, "deactivation failed")
-	if err != nil {
-		return err
-	}
-	_, err = c.verifyOnlineResponse(respBody)
+	_, err = c.callOnline(context.Background(), "/api/v1/license/deactivate", reqBody, nonce, "deactivation failed", false)
 	return err
 }
 
@@ -146,17 +158,24 @@ func (c *Client) SetOnRenewed(fn func(res *VerifyResult)) {
 	c.mu.Unlock()
 }
 
-// StartHeartbeat 启动后台心跳
+// SetOnLeaseWriteError 注册租约持久化失败回调（用于日志告警）
+func (c *Client) SetOnLeaseWriteError(fn func(err error)) {
+	c.mu.Lock()
+	c.onLeaseWriteErr = fn
+	c.mu.Unlock()
+}
+
+// StartHeartbeat 启动后台心跳（绑定可取消 context，停止时立即取消在途请求，防止旧协程覆写/误删新租约）
 func (c *Client) StartHeartbeat(interval, gracePeriod time.Duration, onDeactivated func(reason string)) {
 	c.mu.Lock()
 	if c.running {
 		c.mu.Unlock()
 		return
 	}
+	hbCtx, hbCancel := context.WithCancel(context.Background())
 	c.running = true
+	c.hbCancel = hbCancel
 	c.lastHeartbeatOK = time.Now()
-	stopCh := make(chan struct{})
-	c.stopCh = stopCh
 	c.mu.Unlock()
 
 	go func() {
@@ -165,7 +184,10 @@ func (c *Client) StartHeartbeat(interval, gracePeriod time.Duration, onDeactivat
 		for {
 			select {
 			case <-ticker.C:
-				res, err := c.Heartbeat()
+				res, err := c.heartbeatContext(hbCtx)
+				if hbCtx.Err() != nil {
+					return
+				}
 				if err != nil {
 					if IsDeactivatedError(err) {
 						c.ClearLease()
@@ -184,27 +206,41 @@ func (c *Client) StartHeartbeat(interval, gracePeriod time.Duration, onDeactivat
 					}
 					continue
 				}
+				if res == nil || !res.Valid {
+					reason := "授权已失效"
+					if res != nil && res.Reason != "" {
+						reason = res.Reason
+					}
+					c.ClearLease()
+					c.setHeartbeatRunning(false)
+					if onDeactivated != nil {
+						onDeactivated(reason)
+					}
+					return
+				}
 				c.setLastHeartbeatOK(time.Now())
 				c.mu.Lock()
 				renewCb := c.onRenewed
 				c.mu.Unlock()
-				if renewCb != nil && res != nil {
+				if renewCb != nil {
 					renewCb(res)
 				}
-			case <-stopCh:
+			case <-hbCtx.Done():
 				return
 			}
 		}
 	}()
 }
 
-// StopHeartbeat 停止心跳
+// StopHeartbeat 停止心跳并取消在途请求
 func (c *Client) StopHeartbeat() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.running {
-		close(c.stopCh)
-		c.running = false
+	cancel := c.hbCancel
+	c.hbCancel = nil
+	c.running = false
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -261,8 +297,8 @@ func IsDeactivatedError(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "DEACTIVATED:")
 }
 
-func (c *Client) callOnline(path string, reqBody interface{}, expectedNonce, errPrefix string) (*VerifyResult, error) {
-	respBody, err := c.postJSON(path, reqBody, errPrefix)
+func (c *Client) callOnline(ctx context.Context, path string, reqBody interface{}, expectedNonce, errPrefix string, persistLease bool) (*VerifyResult, error) {
+	respBody, err := c.postJSON(ctx, path, reqBody, errPrefix)
 	if err != nil {
 		return nil, err
 	}
@@ -278,30 +314,47 @@ func (c *Client) callOnline(path string, reqBody interface{}, expectedNonce, err
 		return nil, err
 	}
 	res.Mode = "online"
-	if res.Valid && c.config.LeaseFile != "" {
-		_ = atomicWriteFile(c.config.LeaseFile, respBody, 0600)
+	if persistLease && res.Valid && c.config.LeaseFile != "" && ctx.Err() == nil {
+		if writeErr := atomicWriteFile(c.config.LeaseFile, respBody, 0600); writeErr != nil {
+			c.mu.Lock()
+			cb := c.onLeaseWriteErr
+			c.mu.Unlock()
+			if cb != nil {
+				cb(writeErr)
+			}
+		}
 	}
 	return &res, nil
 }
 
-func (c *Client) postJSON(path string, payload interface{}, errPrefix string) ([]byte, error) {
+func (c *Client) postJSON(ctx context.Context, path string, payload interface{}, errPrefix string) ([]byte, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}
 	url := strings.TrimRight(c.config.ServerURL, "/") + path
-	resp, err := c.httpClient.Post(url, "application/json", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("http request failed: %w", err)
+		return nil, fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, transientError{err: fmt.Errorf("http request failed: %w", err)}
 	}
 	defer resp.Body.Close()
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
+		return nil, transientError{err: fmt.Errorf("read response: %w", err)}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, parseAPIError(errPrefix, respBody)
+		apiErr := parseAPIError(errPrefix, respBody)
+		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+			return nil, transientError{err: apiErr}
+		}
+		return nil, apiErr
 	}
 	return respBody, nil
 }
@@ -316,7 +369,7 @@ func (c *Client) validateOnlineClaims(res *VerifyResult, expectedNonce string) e
 	if res.HardwareFingerprint != c.config.Fingerprint {
 		return fmt.Errorf("响应机器指纹与本机不匹配")
 	}
-	if c.config.ExpectedProductCode != "" && res.ProductCode != "" && res.ProductCode != c.config.ExpectedProductCode {
+	if c.config.ExpectedProductCode != "" && res.Valid && res.ProductCode != c.config.ExpectedProductCode {
 		return fmt.Errorf("响应产品编码不匹配（期望 %s，实际 %s）", c.config.ExpectedProductCode, res.ProductCode)
 	}
 	if res.ServerTime == nil {
@@ -346,7 +399,7 @@ func (c *Client) verifyOnlineResponse(respBody []byte) (json.RawMessage, error) 
 	if signed.Signature == "" {
 		return nil, fmt.Errorf("服务端响应缺少签名，可能为伪造服务")
 	}
-	if err := verifySignature(signed.Data, signed.Signature, c.config.PublicKey); err != nil {
+	if err := verifySignature(SignDomainOnline, signed.Data, signed.Signature, c.config.PublicKey); err != nil {
 		return nil, fmt.Errorf("响应签名验证失败，数据可能被篡改: %w", err)
 	}
 	return signed.Data, nil

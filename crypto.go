@@ -16,6 +16,13 @@ import (
 	"time"
 )
 
+const (
+	// SignDomainOnline / SignDomainOffline 与 license-core 保持一致的签名域隔离前缀，
+	// 防止同一产品公钥下在线响应与离线证书互换冒用。
+	SignDomainOnline  = "license:v2:online:"
+	SignDomainOffline = "license:v2:offline:"
+)
+
 func generateNonce() (string, error) {
 	buf := make([]byte, 16)
 	if _, err := rand.Read(buf); err != nil {
@@ -24,7 +31,7 @@ func generateNonce() (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
-func verifySignature(data []byte, signatureBase64, publicKeyPEM string) error {
+func verifySignature(domain string, data []byte, signatureBase64, publicKeyPEM string) error {
 	block, _ := pem.Decode([]byte(publicKeyPEM))
 	if block == nil {
 		return fmt.Errorf("无法解析PEM格式公钥")
@@ -45,8 +52,12 @@ func verifySignature(data []byte, signatureBase64, publicKeyPEM string) error {
 		return fmt.Errorf("解码签名失败: %w", err)
 	}
 
-	hash := sha256.Sum256(data)
-	return rsa.VerifyPKCS1v15(publicKey, crypto.SHA256, hash[:], signature)
+	h := sha256.New()
+	if domain != "" {
+		_, _ = h.Write([]byte(domain))
+	}
+	_, _ = h.Write(data)
+	return rsa.VerifyPKCS1v15(publicKey, crypto.SHA256, h.Sum(nil), signature)
 }
 
 // atomicWriteFile 先写同目录临时文件再原子重命名，避免写入中断损坏正式授权文件。

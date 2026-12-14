@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -25,14 +26,17 @@ func (c *Client) VerifyLease() (*VerifyResult, error) {
 	if err := json.Unmarshal(dataBytes, &result); err != nil {
 		return nil, fmt.Errorf("unmarshal lease: %w", err)
 	}
+	if !result.Valid {
+		return nil, fmt.Errorf("本地授权租约状态无效")
+	}
 	if result.LicenseCode != c.config.LicenseCode {
 		return nil, fmt.Errorf("租约授权码不匹配")
 	}
 	if result.HardwareFingerprint != c.config.Fingerprint {
 		return nil, fmt.Errorf("租约机器指纹不匹配")
 	}
-	if c.config.ExpectedProductCode != "" && result.ProductCode != "" && result.ProductCode != c.config.ExpectedProductCode {
-		return nil, fmt.Errorf("租约产品编码不匹配")
+	if c.config.ExpectedProductCode != "" && result.ProductCode != c.config.ExpectedProductCode {
+		return nil, fmt.Errorf("租约产品编码不匹配（期望 %s，实际 %s）", c.config.ExpectedProductCode, result.ProductCode)
 	}
 	now := time.Now().UTC()
 	if result.LeaseUntil == nil || result.LeaseUntil.Before(now) {
@@ -41,7 +45,6 @@ func (c *Client) VerifyLease() (*VerifyResult, error) {
 	if result.LicenseType != "permanent" && result.ExpiresAt != nil && result.ExpiresAt.Before(now) {
 		return nil, fmt.Errorf("授权已过期")
 	}
-	result.Valid = true
 	result.Mode = "online"
 	return &result, nil
 }
@@ -53,7 +56,7 @@ func (c *Client) ClearLease() {
 	}
 }
 
-// VerifyOffline 离线验证（仅支持原始字节验签格式，并校验全类型过期时间）
+// VerifyOffline 离线验证（使用离线专用签名域，强制校验离线必填字段与全类型过期时间）
 func (c *Client) VerifyOffline() (*VerifyResult, error) {
 	return c.verifyOfflineInternal(true)
 }
@@ -86,13 +89,16 @@ func (c *Client) verifyOfflineInternal(enforceTimeGuard bool) (*VerifyResult, er
 	if err != nil {
 		return nil, fmt.Errorf("decode license payload: %w", err)
 	}
-	if err := verifySignature(payloadBytes, env.Signature, c.config.PublicKey); err != nil {
+	if err := verifySignature(SignDomainOffline, payloadBytes, env.Signature, c.config.PublicKey); err != nil {
 		return &VerifyResult{Valid: false, Reason: "签名验证失败: " + err.Error(), Mode: "offline"}, nil
 	}
 
 	var payload LicensePayload
 	if err := json.Unmarshal(payloadBytes, &payload); err != nil {
 		return nil, fmt.Errorf("parse license payload: %w", err)
+	}
+	if strings.TrimSpace(payload.Code) == "" || payload.IssuedAt.IsZero() {
+		return &VerifyResult{Valid: false, Reason: "离线证书缺少必要字段（授权码或签发时间）", Mode: "offline"}, nil
 	}
 
 	result := &VerifyResult{
@@ -114,7 +120,9 @@ func (c *Client) verifyOfflineInternal(enforceTimeGuard bool) (*VerifyResult, er
 	if payload.LicenseType != "permanent" && payload.ExpiresAt != nil && payload.ExpiresAt.Before(now) {
 		result.Valid = false
 		result.Reason = "授权已过期"
-		c.updateTimeGuard(now)
+		if enforceTimeGuard {
+			c.updateTimeGuard(now)
+		}
 		return result, nil
 	}
 	if payload.HardwareFingerprint != "" && payload.HardwareFingerprint != c.config.Fingerprint {
@@ -124,6 +132,8 @@ func (c *Client) verifyOfflineInternal(enforceTimeGuard bool) (*VerifyResult, er
 	}
 
 	result.Valid = true
-	c.updateTimeGuard(now)
+	if enforceTimeGuard {
+		c.updateTimeGuard(now)
+	}
 	return result, nil
 }

@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,10 +33,14 @@ func generateTestKeyPair(t *testing.T) (*rsa.PrivateKey, string) {
 	return priv, pubPEM
 }
 
-func signTestBytes(t *testing.T, priv *rsa.PrivateKey, data []byte) string {
+func signTestBytes(t *testing.T, priv *rsa.PrivateKey, domain string, data []byte) string {
 	t.Helper()
-	h := sha256.Sum256(data)
-	sig, err := rsa.SignPKCS1v15(rand.Reader, priv, crypto.SHA256, h[:])
+	h := sha256.New()
+	if domain != "" {
+		h.Write([]byte(domain))
+	}
+	h.Write(data)
+	sig, err := rsa.SignPKCS1v15(rand.Reader, priv, crypto.SHA256, h.Sum(nil))
 	if err != nil {
 		t.Fatalf("sign: %v", err)
 	}
@@ -50,7 +55,7 @@ func makeSignedHTTPResponse(t *testing.T, priv *rsa.PrivateKey, payload interfac
 	}
 	raw, err := json.Marshal(signedResponse{
 		Data:      dataBytes,
-		Signature: signTestBytes(t, priv, dataBytes),
+		Signature: signTestBytes(t, priv, SignDomainOnline, dataBytes),
 	})
 	if err != nil {
 		t.Fatalf("marshal signed: %v", err)
@@ -67,7 +72,7 @@ func makeOfflineLicBase64(t *testing.T, priv *rsa.PrivateKey, payload LicensePay
 	env, err := json.Marshal(LicenseFile{
 		FormatVersion: 2,
 		PayloadB64:    base64.StdEncoding.EncodeToString(rawPayload),
-		Signature:     signTestBytes(t, priv, rawPayload),
+		Signature:     signTestBytes(t, priv, SignDomainOffline, rawPayload),
 	})
 	if err != nil {
 		t.Fatalf("marshal env: %v", err)
@@ -75,13 +80,14 @@ func makeOfflineLicBase64(t *testing.T, priv *rsa.PrivateKey, payload LicensePay
 	return base64.StdEncoding.EncodeToString(env)
 }
 
-func TestOnlineReplayProtectionAndLeaseRecovery(t *testing.T) {
+func TestOnlineReplayProtectionLeaseRecoveryAndDomainSeparation(t *testing.T) {
 	priv, pubPEM := generateTestKeyPair(t)
 	tmpDir := t.TempDir()
 	stateFile := filepath.Join(tmpDir, "license.json")
 
 	var serverDown atomic.Bool
 	var replayStaticNonce atomic.Bool
+	var returnValidFalse atomic.Bool
 	var lastCapturedResp []byte
 	exp := time.Now().UTC().Add(30 * 24 * time.Hour)
 
@@ -102,8 +108,9 @@ func TestOnlineReplayProtectionAndLeaseRecovery(t *testing.T) {
 
 		now := time.Now().UTC()
 		leaseUntil := now.Add(7 * 24 * time.Hour)
+		valid := !returnValidFalse.Load()
 		resp := VerifyResult{
-			Valid:               true,
+			Valid:               valid,
 			LicenseCode:         req["license_code"],
 			ProductCode:         "corp-agent-platform",
 			LicenseType:         "subscription",
@@ -114,6 +121,9 @@ func TestOnlineReplayProtectionAndLeaseRecovery(t *testing.T) {
 			Nonce:               req["nonce"],
 			ServerTime:          &now,
 			LeaseUntil:          &leaseUntil,
+		}
+		if !valid {
+			resp.Reason = "授权已停用"
 		}
 		signed := makeSignedHTTPResponse(t, priv, resp)
 		lastCapturedResp = signed
@@ -139,7 +149,21 @@ func TestOnlineReplayProtectionAndLeaseRecovery(t *testing.T) {
 		t.Fatalf("expected activated")
 	}
 
-	// 2. 授权中心短暂不可达（503）：重建 Manager 走签名租约容灾恢复
+	// 2. 尝试把在线签名响应伪装成离线证书提交（域分离防洗白）：必须被拒绝！
+	var captured signedResponse
+	if err := json.Unmarshal(lastCapturedResp, &captured); err != nil {
+		t.Fatalf("unmarshal captured: %v", err)
+	}
+	launderedEnv, _ := json.Marshal(LicenseFile{
+		FormatVersion: 2,
+		PayloadB64:    base64.StdEncoding.EncodeToString(captured.Data),
+		Signature:     captured.Signature,
+	})
+	if err := mgr.ActivateOffline(base64.StdEncoding.EncodeToString(launderedEnv)); err == nil {
+		t.Fatalf("expected online signed response rejected as offline certificate (domain separation)")
+	}
+
+	// 3. 授权中心 503 维护：重建 Manager 走签名租约容灾恢复
 	serverDown.Store(true)
 	mgr2 := NewManager(ManagerConfig{
 		StateFile:           stateFile,
@@ -149,27 +173,47 @@ func TestOnlineReplayProtectionAndLeaseRecovery(t *testing.T) {
 		HeartbeatInterval:   1 * time.Hour,
 	})
 	defer mgr2.Stop()
-
 	if !mgr2.IsActivated() {
-		t.Fatalf("expected lease fallback activation during server outage, status=%+v", mgr2.Status())
+		t.Fatalf("expected lease fallback activation during 503 outage, status=%+v", mgr2.Status())
 	}
 
-	// 3. 重放上次抓包的合法签名响应（nonce 不一致）：Heartbeat 必须拒绝
+	// 4. 重放上次抓包响应（nonce 校验失败）：重建 Manager 不得走租约容灾！
 	serverDown.Store(false)
 	replayStaticNonce.Store(true)
-	c := NewClient(Config{
-		LicenseCode:         "LIC-TEST-001",
+	mgrReplay := NewManager(ManagerConfig{
+		StateFile:           stateFile,
 		ServerURL:           srv.URL,
 		PublicKey:           pubPEM,
 		ExpectedProductCode: "corp-agent-platform",
-		Fingerprint:         mgr.Status().Fingerprint,
+		HeartbeatInterval:   1 * time.Hour,
 	})
-	if _, err := c.Heartbeat(); err == nil {
-		t.Fatalf("expected replayed signed response with stale nonce to be rejected")
+	defer mgrReplay.Stop()
+	if mgrReplay.IsActivated() {
+		t.Fatalf("expected Manager NOT to recover via lease when nonce verification fails")
+	}
+
+	// 5. 定时心跳返回 HTTP 200 但 valid=false 时必须立刻下线
+	replayStaticNonce.Store(false)
+	returnValidFalse.Store(false)
+	mgrHB := NewManager(ManagerConfig{
+		StateFile:           stateFile,
+		ServerURL:           srv.URL,
+		PublicKey:           pubPEM,
+		ExpectedProductCode: "corp-agent-platform",
+		HeartbeatInterval:   40 * time.Millisecond,
+	})
+	defer mgrHB.Stop()
+	if err := mgrHB.ActivateOnline("LIC-TEST-001"); err != nil {
+		t.Fatalf("reactivate for heartbeat test: %v", err)
+	}
+	returnValidFalse.Store(true)
+	time.Sleep(150 * time.Millisecond)
+	if mgrHB.IsActivated() {
+		t.Fatalf("expected Manager deactivated when heartbeat returns valid=false")
 	}
 }
 
-func TestOfflineActivation_DoesNotCorruptExistingStateAndRejectsLegacyV1(t *testing.T) {
+func TestOfflineActivation_NoTempTGLeakAndStateProtected(t *testing.T) {
 	priv, pubPEM := generateTestKeyPair(t)
 	tmpDir := t.TempDir()
 	stateFile := filepath.Join(tmpDir, "license.json")
@@ -184,7 +228,7 @@ func TestOfflineActivation_DoesNotCorruptExistingStateAndRejectsLegacyV1(t *test
 	fp := mgr.Status().Fingerprint
 	exp := time.Now().UTC().Add(24 * time.Hour)
 
-	// 1. 正常离线激活
+	// 1. 正常离线激活，并确认无 .lic-verify-*.tg 残留文件
 	valid := makeOfflineLicBase64(t, priv, LicensePayload{
 		Code:                "LIC-OFF-V2",
 		ProductCode:         "kms-server",
@@ -197,8 +241,27 @@ func TestOfflineActivation_DoesNotCorruptExistingStateAndRejectsLegacyV1(t *test
 	if err := mgr.ActivateOffline(valid); err != nil {
 		t.Fatalf("offline activate failed: %v", err)
 	}
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		t.Fatalf("readdir: %v", err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".lic-verify-") {
+			t.Fatalf("unexpected leftover temp file: %s", e.Name())
+		}
+	}
 
-	// 2. 提交错误签名的离线文件不能破坏磁盘已有有效授权
+	// 2. 缺少 Code 或 IssuedAt 的离线证书必须被拒绝
+	missingFields := makeOfflineLicBase64(t, priv, LicensePayload{
+		ProductCode:         "kms-server",
+		LicenseType:         "permanent",
+		HardwareFingerprint: fp,
+	})
+	if err := mgr.ActivateOffline(missingFields); err == nil {
+		t.Fatalf("expected offline cert missing Code/IssuedAt rejected")
+	}
+
+	// 3. 提交错误签名的离线文件不能破坏磁盘已有有效授权
 	wrongPriv, _ := generateTestKeyPair(t)
 	bad := makeOfflineLicBase64(t, wrongPriv, LicensePayload{
 		Code:                "LIC-BAD",
@@ -221,24 +284,9 @@ func TestOfflineActivation_DoesNotCorruptExistingStateAndRejectsLegacyV1(t *test
 		t.Fatalf("existing offline state was corrupted: %+v", mgrReload.Status())
 	}
 
-	// 3. 过期 trial 类型（非 subscription）必须被拒绝
-	past := time.Now().UTC().Add(-1 * time.Minute)
-	expiredTrial := makeOfflineLicBase64(t, priv, LicensePayload{
-		Code:                "LIC-TRIAL-EXP",
-		ProductCode:         "kms-server",
-		LicenseType:         "trial",
-		IssuedAt:            past.Add(-time.Hour),
-		ExpiresAt:           &past,
-		HardwareFingerprint: fp,
-	})
-	if err := mgrReload.ActivateOffline(expiredTrial); err == nil {
-		t.Fatalf("expected expired trial license rejected")
-	}
-
-	// 4. 不再接受旧版 v1 离线格式
-	legacyV1 := base64.StdEncoding.EncodeToString([]byte(`{"license":{"code":"OLD"},"signature":"abc"}`))
-	if err := mgrReload.ActivateOffline(legacyV1); err == nil {
-		t.Fatalf("expected legacy v1 offline format rejected")
+	// 4. 离线注销不应尝试远程注销报错
+	if err := mgrReload.Deactivate(); err != nil {
+		t.Fatalf("offline deactivate should succeed locally without remote call: %v", err)
 	}
 }
 

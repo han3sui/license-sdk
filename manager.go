@@ -18,19 +18,20 @@ type persistedState struct {
 }
 
 // Manager 通用授权生命周期管理器：
-// 封装状态锁、代际防误杀、离线先验签再落盘、在线重启租约容灾、心跳热续租与实时过期校验。
+// 封装生命周期互斥、代际防误杀、离线先验签再落盘、在线重启租约容灾、心跳热续租与实时过期校验。
 type Manager struct {
-	cfg               ManagerConfig
-	mu                sync.RWMutex
-	gen               uint64
-	client            *Client
-	activated         bool
-	inLeaseFallback   bool
-	lastResult        *VerifyResult
-	licenseCode       string
-	lastReason        string
-	fingerprintMeta   FingerprintMeta
-	hostname          string
+	cfg             ManagerConfig
+	opMu            sync.Mutex   // 串行化激活/注销/停止等状态切换与磁盘写操作，避免与读锁冲突
+	mu              sync.RWMutex // 保护内存快照读写
+	gen             uint64
+	client          *Client
+	activated       bool
+	inLeaseFallback bool
+	lastResult      *VerifyResult
+	licenseCode     string
+	lastReason      string
+	fingerprintMeta FingerprintMeta
+	hostname        string
 }
 
 // NewManager 创建并初始化授权管理器（自动执行本地持久化恢复）。
@@ -74,7 +75,7 @@ func (m *Manager) newClient(licenseCode, serverURL, licenseFile string) *Client 
 	if serverURL == "" {
 		serverURL = m.cfg.ServerURL
 	}
-	return NewClient(Config{
+	c := NewClient(Config{
 		LicenseCode:             licenseCode,
 		ServerURL:               serverURL,
 		LicenseFile:             licenseFile,
@@ -85,16 +86,23 @@ func (m *Manager) newClient(licenseCode, serverURL, licenseFile string) *Client 
 		FingerprintFallbackFile: m.cfg.fallbackIDFile(),
 		Hostname:                m.hostname,
 	})
+	c.SetOnLeaseWriteError(func(err error) {
+		m.log("warn", fmt.Sprintf("License lease persistence failed: %v", err))
+	})
+	return c
 }
 
 func (m *Manager) tryAutoRestore() {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
 	data, err := os.ReadFile(m.cfg.StateFile)
 	if err != nil {
 		return
 	}
 	var stored persistedState
 	if err := json.Unmarshal(data, &stored); err != nil {
-		m.tryRestoreOffline()
+		m.tryRestoreOfflineLocked()
 		return
 	}
 
@@ -114,33 +122,33 @@ func (m *Manager) tryAutoRestore() {
 			m.log("info", "License auto-restored (online)")
 			return
 		}
-		// 明确被服务端拒绝（吊销/注销/未激活/过期），清除租约并不容灾
-		if err == nil && result != nil && !result.Valid {
-			client.ClearLease()
-			m.setInactiveReason(result.Reason)
-			m.log("warn", "License auto-restore rejected: "+result.Reason)
+		// 仅对网络不可达/超时/5xx/429 临时故障启用签名租约容灾；
+		// 明确业务拒绝、4xx 错误、验签或 nonce 防重放失败一律拒绝恢复！
+		if isTransientError(err) {
+			if leaseRes, leaseErr := client.VerifyLease(); leaseErr == nil && leaseRes.Valid {
+				m.activateOnlineState(client, leaseRes, stored.LicenseCode, true)
+				m.log("warn", fmt.Sprintf("License auto-restored from signed lease (online heartbeat failed: %v)", err))
+				return
+			}
+			m.setInactiveReason(fmt.Sprintf("在线验证失败且无有效本地租约: %v", err))
+			m.log("warn", fmt.Sprintf("License auto-restore failed: %v", err))
 			return
 		}
-		if IsDeactivatedError(err) {
-			client.ClearLease()
-			m.setInactiveReason(err.Error())
-			m.log("warn", "License auto-restore deactivated: "+err.Error())
-			return
+		client.ClearLease()
+		reason := ""
+		if err != nil {
+			reason = err.Error()
+		} else if result != nil {
+			reason = result.Reason
 		}
-		// 授权中心网络/临时故障：尝试使用服务端签名的本地租约容灾，并继续启动心跳自动重连续租
-		if leaseRes, leaseErr := client.VerifyLease(); leaseErr == nil && leaseRes.Valid {
-			m.activateOnlineState(client, leaseRes, stored.LicenseCode, true)
-			m.log("warn", fmt.Sprintf("License auto-restored from signed lease (online verify failed: %v)", err))
-			return
-		}
-		m.setInactiveReason(fmt.Sprintf("在线验证失败且无有效本地租约: %v", err))
-		m.log("warn", fmt.Sprintf("License auto-restore failed: %v", err))
+		m.setInactiveReason(reason)
+		m.log("warn", "License auto-restore rejected: "+reason)
 	case "offline":
-		m.tryRestoreOffline()
+		m.tryRestoreOfflineLocked()
 	}
 }
 
-func (m *Manager) tryRestoreOffline() {
+func (m *Manager) tryRestoreOfflineLocked() {
 	licFile := m.cfg.licFile()
 	if _, err := os.Stat(licFile); err != nil {
 		return
@@ -154,11 +162,17 @@ func (m *Manager) tryRestoreOffline() {
 	}
 	if result != nil && result.Reason != "" {
 		m.setInactiveReason(result.Reason)
+	} else if err != nil {
+		m.setInactiveReason(err.Error())
+		m.log("warn", "License offline auto-restore failed: "+err.Error())
 	}
 }
 
-// ActivateOnline 在线激活（先校验通过，再停止旧协程并切换状态与落盘）
+// ActivateOnline 在线激活（串行化切换，先校验通过，再停止旧协程并切换状态与落盘）
 func (m *Manager) ActivateOnline(licenseCode string) error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
 	licenseCode = strings.TrimSpace(licenseCode)
 	if licenseCode == "" {
 		return fmt.Errorf("授权码不能为空")
@@ -180,8 +194,11 @@ func (m *Manager) ActivateOnline(licenseCode string) error {
 	return nil
 }
 
-// ActivateOffline 离线激活（先写入临时文件完成完整验签，通过后再原子覆盖正式文件）
+// ActivateOffline 离线激活（串行化切换，先写临时文件完成完整验签，通过后再原子覆盖正式文件）
 func (m *Manager) ActivateOffline(fileContent string) error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
 	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(fileContent))
 	if err != nil {
 		return fmt.Errorf("License 文件解码失败，请确认粘贴的是完整的 License 文件内容: %w", err)
@@ -210,7 +227,6 @@ func (m *Manager) ActivateOffline(fileContent string) error {
 		return fmt.Errorf("关闭临时校验文件失败: %w", err)
 	}
 
-	// 新证书先跳过旧 TimeGuard 进行签名、指纹、产品码和有效期校验
 	verifyClient := m.newClient("", m.cfg.ServerURL, tmpPath)
 	result, err := verifyClient.verifyOfflineSkipTimeGuard()
 	if err != nil {
@@ -220,7 +236,6 @@ func (m *Manager) ActivateOffline(fileContent string) error {
 		return fmt.Errorf("授权无效: %s", result.Reason)
 	}
 
-	// 校验完全通过后，才原子替换正式 .lic 文件并持久化状态、重置旧 TimeGuard
 	licFile := m.cfg.licFile()
 	if err := atomicWriteFile(licFile, decoded, 0644); err != nil {
 		return fmt.Errorf("保存 License 文件失败: %w", err)
@@ -237,11 +252,15 @@ func (m *Manager) ActivateOffline(fileContent string) error {
 	return nil
 }
 
-// Deactivate 注销本地与远程授权
+// Deactivate 注销本地与远程授权（串行化执行，离线模式跳过远程调用，在线模式远程注销失败仍清理本地并返回错误提示）
 func (m *Manager) Deactivate() error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
 	m.mu.Lock()
 	m.gen++
 	oldClient := m.client
+	wasOnline := m.lastResult != nil && m.lastResult.Mode == "online"
 	m.client = nil
 	m.activated = false
 	m.inLeaseFallback = false
@@ -250,21 +269,28 @@ func (m *Manager) Deactivate() error {
 	m.lastReason = ""
 	m.mu.Unlock()
 
+	var remoteErr error
 	if oldClient != nil {
 		oldClient.StopHeartbeat()
 		oldClient.StopOfflineWatchdog()
 		oldClient.ResetTimeGuard()
 		oldClient.ClearLease()
-		_ = oldClient.Deactivate()
+		if wasOnline {
+			remoteErr = oldClient.Deactivate()
+		}
 	}
 
 	_ = os.Remove(m.cfg.StateFile)
 	_ = os.Remove(m.cfg.licFile())
 	_ = os.Remove(m.cfg.leaseFile())
+	if remoteErr != nil {
+		m.log("warn", fmt.Sprintf("Local license cleared, but remote deactivation failed: %v", remoteErr))
+		return fmt.Errorf("本地已注销，但远程实例释放失败: %w", remoteErr)
+	}
 	return nil
 }
 
-// IsActivated 实时判断当前是否处于有效授权状态（同步校验过期时间与容灾租约截止时间）
+// IsActivated 实时判断当前是否处于有效授权状态（同步校验有效标志、过期时间与容灾租约截止时间）
 func (m *Manager) IsActivated() bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -272,7 +298,7 @@ func (m *Manager) IsActivated() bool {
 }
 
 func (m *Manager) isActivatedLocked(now time.Time) bool {
-	if !m.activated || m.lastResult == nil {
+	if !m.activated || m.lastResult == nil || !m.lastResult.Valid {
 		return false
 	}
 	if m.lastResult.LicenseType != "permanent" && m.lastResult.ExpiresAt != nil && m.lastResult.ExpiresAt.Before(now) {
@@ -284,7 +310,15 @@ func (m *Manager) isActivatedLocked(now time.Time) bool {
 	return true
 }
 
-// Status 获取当前授权状态快照
+func cloneTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	return &cp
+}
+
+// Status 获取当前授权状态快照（时间指针做值拷贝，避免调用方修改影响内部状态）
 func (m *Manager) Status() StatusSnapshot {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -301,8 +335,8 @@ func (m *Manager) Status() StatusSnapshot {
 		snap.LicenseCode = m.lastResult.LicenseCode
 		snap.ProductCode = m.lastResult.ProductCode
 		snap.LicenseType = m.lastResult.LicenseType
-		snap.ExpiresAt = m.lastResult.ExpiresAt
-		snap.LeaseUntil = m.lastResult.LeaseUntil
+		snap.ExpiresAt = cloneTimePtr(m.lastResult.ExpiresAt)
+		snap.LeaseUntil = cloneTimePtr(m.lastResult.LeaseUntil)
 		snap.Features = m.lastResult.Features
 		snap.Mode = m.lastResult.Mode
 		if !snap.Activated && snap.Reason == "" {
@@ -328,9 +362,13 @@ func (m *Manager) FeaturesJSON() string {
 
 // Stop 释放后台协程（服务优雅退出时可调用，不注销远程实例）
 func (m *Manager) Stop() {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
 	m.mu.Lock()
 	m.gen++
 	oldClient := m.client
+	m.client = nil
 	m.mu.Unlock()
 	if oldClient != nil {
 		oldClient.StopHeartbeat()
@@ -359,7 +397,7 @@ func (m *Manager) activateOnlineState(client *Client, result *VerifyResult, lice
 	client.SetOnRenewed(func(renewed *VerifyResult) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		if m.gen != currentGen || m.client != client {
+		if m.gen != currentGen || m.client != client || renewed == nil || !renewed.Valid {
 			return
 		}
 		m.lastResult = renewed
