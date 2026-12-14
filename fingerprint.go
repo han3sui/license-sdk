@@ -2,7 +2,9 @@ package license
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
@@ -14,32 +16,39 @@ import (
 )
 
 // CollectFingerprint 采集机器指纹，返回 64 字符的 hex 字符串。
-//
-// 只使用跨重启/Docker 重启后仍然稳定的维度：
-//   - OS + Arch（永远稳定）
-//   - Machine ID（/etc/machine-id 或注册表 MachineGuid，物理机和 VM 上稳定，
-//     Docker 中建议挂载宿主机 /etc/machine-id 为只读卷）
-//   - CPU 型号/ID（同一台物理机上不变）
-//
-// 已排除的不稳定因子：
-//   - MAC 地址：Docker 每次启动随机分配虚拟网卡 MAC
-//   - Hostname：Docker 默认 hostname 是随机容器 ID
-//   - Disk ID：Docker 容器中通常无法采集
 func CollectFingerprint() string {
-	parts := collectFingerprintParts()
-	data := strings.Join(parts, "|")
-	hash := sha256.Sum256([]byte(data))
-	return fmt.Sprintf("%x", hash)
+	return CollectFingerprintWithMeta("").Fingerprint
 }
 
-func collectFingerprintParts() []string {
-	var parts []string
-
-	parts = append(parts, "os:"+runtime.GOOS, "arch:"+runtime.GOARCH)
-
-	if machineID := getMachineIdentifier(); machineID != "" {
-		parts = append(parts, "machine:"+machineID)
+// CollectFingerprintWithMeta 采集机器指纹并返回来源标记。
+// 优先使用宿主机稳定的系统 ID（/etc/machine-id、DMI product_uuid、Windows MachineGuid、macOS PlatformUUID）；
+// 当运行在未挂载宿主机 machine-id 的容器环境时，若传入 fallbackFile，则生成并持久化一个安装唯一 ID，
+// 防止同款 CPU 的所有容器退化为完全相同的指纹。
+func CollectFingerprintWithMeta(fallbackFile string) FingerprintMeta {
+	parts, source := collectFingerprintParts(fallbackFile)
+	data := strings.Join(parts, "|")
+	hash := sha256.Sum256([]byte(data))
+	return FingerprintMeta{
+		Fingerprint: fmt.Sprintf("%x", hash),
+		Source:      source,
 	}
+}
+
+func collectFingerprintParts(fallbackFile string) ([]string, string) {
+	parts := []string{"os:" + runtime.GOOS, "arch:" + runtime.GOARCH}
+	source := "cpu_only"
+
+	machineID, idSource := getMachineIdentifier()
+	if machineID != "" {
+		parts = append(parts, "machine:"+machineID)
+		source = idSource
+	} else if fallbackFile != "" {
+		if fbID := loadOrCreateFallbackID(fallbackFile); fbID != "" {
+			parts = append(parts, "machine:"+fbID)
+			source = "fallback_file"
+		}
+	}
+
 	if cpuID := getCPUIdentifier(); cpuID != "" {
 		parts = append(parts, "cpu:"+cpuID)
 	}
@@ -54,22 +63,45 @@ func collectFingerprintParts() []string {
 	}
 	sort.Strings(normalized)
 	if len(normalized) == 0 {
-		return []string{"fallback:unknown"}
+		return []string{"fallback:unknown"}, "unknown"
 	}
-	return normalized
+	return normalized, source
 }
 
-func getMachineIdentifier() string {
-	switch runtime.GOOS {
-	case "windows":
-		return getWindowsMachineGUID()
-	case "linux":
-		return getLinuxMachineID()
-	case "darwin":
-		return getDarwinPlatformUUID()
-	default:
+func loadOrCreateFallbackID(path string) string {
+	if raw, err := os.ReadFile(path); err == nil {
+		if id := strings.TrimSpace(string(raw)); id != "" {
+			return id
+		}
+	}
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
 		return ""
 	}
+	id := hex.EncodeToString(buf)
+	_ = atomicWriteFile(path, []byte(id+"\n"), 0600)
+	return id
+}
+
+func getMachineIdentifier() (string, string) {
+	switch runtime.GOOS {
+	case "windows":
+		if id := getWindowsMachineGUID(); id != "" {
+			return id, "system"
+		}
+	case "linux":
+		if id := getLinuxMachineID(); id != "" {
+			return id, "system"
+		}
+		if id := getLinuxDMIProductUUID(); id != "" {
+			return id, "dmi"
+		}
+	case "darwin":
+		if id := getDarwinPlatformUUID(); id != "" {
+			return id, "system"
+		}
+	}
+	return "", ""
 }
 
 func getCPUIdentifier() string {
@@ -101,6 +133,17 @@ func getWindowsMachineGUID() string {
 
 func getLinuxMachineID() string {
 	for _, path := range []string{"/etc/machine-id", "/var/lib/dbus/machine-id"} {
+		if b, err := os.ReadFile(path); err == nil {
+			if v := strings.TrimSpace(string(b)); v != "" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+func getLinuxDMIProductUUID() string {
+	for _, path := range []string{"/sys/class/dmi/id/product_uuid", "/sys/devices/virtual/dmi/id/product_uuid"} {
 		if b, err := os.ReadFile(path); err == nil {
 			if v := strings.TrimSpace(string(b)); v != "" {
 				return v
