@@ -122,9 +122,9 @@ func (m *Manager) tryAutoRestore() {
 			m.log("info", "License auto-restored (online)")
 			return
 		}
-		// 仅对网络不可达/超时/5xx/429 临时故障启用签名租约容灾；
-		// 明确业务拒绝、4xx 错误、验签或 nonce 防重放失败一律拒绝恢复！
-		if isTransientError(err) {
+		// 明确远程注销优先级最高；仅对网络不可达/超时/5xx/429 临时故障启用签名租约容灾；
+		// 明确业务拒绝、4xx 错误、TLS 证书错误、验签或 nonce 防重放失败一律拒绝恢复！
+		if !IsDeactivatedError(err) && isTransientError(err) {
 			if leaseRes, leaseErr := client.VerifyLease(); leaseErr == nil && leaseRes.Valid {
 				m.activateOnlineState(client, leaseRes, stored.LicenseCode, true)
 				m.log("warn", fmt.Sprintf("License auto-restored from signed lease (online heartbeat failed: %v)", err))
@@ -260,7 +260,7 @@ func (m *Manager) Deactivate() error {
 	m.mu.Lock()
 	m.gen++
 	oldClient := m.client
-	wasOnline := m.lastResult != nil && m.lastResult.Mode == "online"
+	wasOnline := oldClient != nil && oldClient.config.LicenseCode != ""
 	m.client = nil
 	m.activated = false
 	m.inLeaseFallback = false
@@ -360,19 +360,18 @@ func (m *Manager) FeaturesJSON() string {
 	return m.lastResult.Features
 }
 
-// Stop 释放后台协程（服务优雅退出时可调用，不注销远程实例）
+// Stop 释放后台协程（服务优雅退出时可调用，不注销远程实例，保留 client 引用以支持后续 Deactivate）
 func (m *Manager) Stop() {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 
 	m.mu.Lock()
 	m.gen++
-	oldClient := m.client
-	m.client = nil
+	client := m.client
 	m.mu.Unlock()
-	if oldClient != nil {
-		oldClient.StopHeartbeat()
-		oldClient.StopOfflineWatchdog()
+	if client != nil {
+		client.StopHeartbeat()
+		client.StopOfflineWatchdog()
 	}
 }
 

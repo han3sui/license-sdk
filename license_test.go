@@ -149,7 +149,24 @@ func TestOnlineReplayProtectionLeaseRecoveryAndDomainSeparation(t *testing.T) {
 		t.Fatalf("expected activated")
 	}
 
-	// 2. 尝试把在线签名响应伪装成离线证书提交（域分离防洗白）：必须被拒绝！
+	// 2. 域分离严格验证：完全合法的离线 LicensePayload 用在线域签名必须被拒，用离线域签名必须通过
+	completePayload := LicensePayload{
+		Code:                "LIC-DOMAIN-TEST",
+		ProductCode:         "corp-agent-platform",
+		LicenseType:         "permanent",
+		IssuedAt:            time.Now().UTC(),
+		HardwareFingerprint: mgr.Status().Fingerprint,
+	}
+	completeRaw, _ := json.Marshal(completePayload)
+	onlineSignedEnv, _ := json.Marshal(LicenseFile{
+		FormatVersion: 2,
+		PayloadB64:    base64.StdEncoding.EncodeToString(completeRaw),
+		Signature:     signTestBytes(t, priv, SignDomainOnline, completeRaw),
+	})
+	if err := mgr.ActivateOffline(base64.StdEncoding.EncodeToString(onlineSignedEnv)); err == nil {
+		t.Fatalf("expected payload signed with SignDomainOnline rejected by ActivateOffline")
+	}
+	// 同时验证直接重包装抓包的在线响应也会被拒
 	var captured signedResponse
 	if err := json.Unmarshal(lastCapturedResp, &captured); err != nil {
 		t.Fatalf("unmarshal captured: %v", err)
@@ -251,14 +268,24 @@ func TestOfflineActivation_NoTempTGLeakAndStateProtected(t *testing.T) {
 		}
 	}
 
-	// 2. 缺少 Code 或 IssuedAt 的离线证书必须被拒绝
-	missingFields := makeOfflineLicBase64(t, priv, LicensePayload{
+	// 2. 分别验证单独缺少 Code、单独缺少 IssuedAt 的离线证书均被拒绝
+	missingCode := makeOfflineLicBase64(t, priv, LicensePayload{
+		ProductCode:         "kms-server",
+		LicenseType:         "permanent",
+		IssuedAt:            time.Now().UTC(),
+		HardwareFingerprint: fp,
+	})
+	if err := mgr.ActivateOffline(missingCode); err == nil {
+		t.Fatalf("expected offline cert missing Code rejected")
+	}
+	missingIssuedAt := makeOfflineLicBase64(t, priv, LicensePayload{
+		Code:                "LIC-NO-ISSUED-AT",
 		ProductCode:         "kms-server",
 		LicenseType:         "permanent",
 		HardwareFingerprint: fp,
 	})
-	if err := mgr.ActivateOffline(missingFields); err == nil {
-		t.Fatalf("expected offline cert missing Code/IssuedAt rejected")
+	if err := mgr.ActivateOffline(missingIssuedAt); err == nil {
+		t.Fatalf("expected offline cert missing IssuedAt rejected")
 	}
 
 	// 3. 提交错误签名的离线文件不能破坏磁盘已有有效授权
@@ -273,8 +300,17 @@ func TestOfflineActivation_NoTempTGLeakAndStateProtected(t *testing.T) {
 	if err := mgr.ActivateOffline(bad); err == nil {
 		t.Fatalf("expected invalid signature rejected")
 	}
+	// 4. 离线注销即使配置了 ServerURL 也不得发起远程 HTTP 调用
+	var remoteCalls atomic.Int32
+	fakeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remoteCalls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer fakeServer.Close()
+
 	mgrReload := NewManager(ManagerConfig{
 		StateFile:               stateFile,
+		ServerURL:               fakeServer.URL,
 		PublicKey:               pubPEM,
 		ExpectedProductCode:     "kms-server",
 		OfflineWatchdogInterval: 1 * time.Hour,
@@ -283,10 +319,11 @@ func TestOfflineActivation_NoTempTGLeakAndStateProtected(t *testing.T) {
 	if !mgrReload.IsActivated() || mgrReload.Status().LicenseCode != "LIC-OFF-V2" {
 		t.Fatalf("existing offline state was corrupted: %+v", mgrReload.Status())
 	}
-
-	// 4. 离线注销不应尝试远程注销报错
 	if err := mgrReload.Deactivate(); err != nil {
 		t.Fatalf("offline deactivate should succeed locally without remote call: %v", err)
+	}
+	if got := remoteCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 remote HTTP calls on offline deactivate, got %d", got)
 	}
 }
 
